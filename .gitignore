@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+.claude/
+.idea/
+.vscode/
+
+# The trained checkpoint and the generated corpus are committed on purpose,
+# so that a fresh clone can run the control surface without training first.

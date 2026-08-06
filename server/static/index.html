@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>microlm — control surface</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="mark"></span>
+    <span class="name">microlm</span>
+    <span class="tagline">control surface</span>
+  </div>
+  <div class="specs" id="specs">
+    <span class="spec"><b id="spec-params">—</b> params</span>
+    <span class="spec"><b id="spec-arch">—</b></span>
+    <span class="spec"><b id="spec-vocab">—</b> vocab</span>
+  </div>
+  <div class="topbar-right">
+    <span class="state-pill" id="state-pill" data-state="clean">checkpoint</span>
+    <button class="btn" id="btn-perplexity" title="Measure loss on held-out data with current weights">measure loss</button>
+    <button class="btn btn-warn" id="btn-reset" title="Restore all weights and gains">revert all</button>
+  </div>
+</header>
+
+<main class="layout">
+
+  <!-- ── left column ─────────────────────────────────────────── -->
+  <section class="col-left">
+    <div class="panel panel-chat">
+      <div class="panel-head">
+        <h2>Conversation</h2>
+        <button class="link-btn" id="btn-clear">clear</button>
+      </div>
+      <div class="transcript" id="transcript">
+        <div class="empty-note">Send a message to run the model.</div>
+      </div>
+      <form class="composer" id="composer">
+        <input id="msg" type="text" autocomplete="off" placeholder="say something…" />
+        <button class="btn btn-primary" type="submit" id="btn-send">send</button>
+      </form>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head"><h2>Decoding</h2>
+        <button class="link-btn" id="btn-decode-reset">defaults</button>
+      </div>
+      <div class="controls" id="decoding"></div>
+    </div>
+  </section>
+
+  <!-- ── right column ────────────────────────────────────────── -->
+  <section class="col-right">
+    <div class="panel panel-inspect">
+      <div class="tabs" role="tablist">
+        <button class="tab is-active" data-tab="weights" role="tab">Weights</button>
+        <button class="tab" data-tab="layers" role="tab">Layers &amp; heads</button>
+        <button class="tab" data-tab="attention" role="tab">Attention</button>
+        <button class="tab" data-tab="logits" role="tab">Next token</button>
+      </div>
+
+      <!-- Weights -->
+      <div class="tabpane is-active" data-pane="weights">
+        <div class="weights-grid">
+          <div class="tensor-list" id="tensor-list"></div>
+
+          <div class="weights-main">
+            <div class="hm-head">
+              <div>
+                <span class="hm-name" id="hm-name">—</span>
+                <span class="hm-shape" id="hm-shape"></span>
+              </div>
+              <div class="hm-scale">
+                <span id="hm-min">—</span>
+                <canvas id="colorbar" width="120" height="10"></canvas>
+                <span id="hm-max">—</span>
+              </div>
+            </div>
+
+            <div class="hm-wrap">
+              <canvas id="heatmap"></canvas>
+              <div class="hm-hint" id="hm-hint">select a tensor</div>
+            </div>
+
+            <div class="cell-bar" id="cell-bar">
+              <div class="cell-info">
+                <span class="ci-label">cell</span>
+                <span class="ci-value" id="cell-idx">—</span>
+                <span class="ci-label">value</span>
+                <span class="ci-value" id="cell-val">—</span>
+                <span class="ci-note" id="cell-note"></span>
+              </div>
+              <div class="cell-ops">
+                <input type="number" id="edit-value" step="0.01" value="0" />
+                <button class="btn" data-op="set">set</button>
+                <button class="btn" data-op="scale">scale</button>
+                <button class="btn" data-op="zero">zero</button>
+                <button class="btn" data-op="noise">+noise</button>
+              </div>
+            </div>
+
+            <div class="tensor-ops">
+              <span class="ops-label">whole tensor</span>
+              <button class="btn" data-tensor-op="prune" data-value="0.2">prune 20%</button>
+              <button class="btn" data-tensor-op="prune" data-value="0.5">prune 50%</button>
+              <button class="btn" data-tensor-op="scale" data-value="0">zero all</button>
+              <button class="btn" data-tensor-op="noise" data-value="0.5">noise 0.5σ</button>
+              <button class="btn btn-warn" data-tensor-op="reset">revert tensor</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Layers & heads -->
+      <div class="tabpane" data-pane="layers">
+        <p class="pane-note">
+          Scale a branch or an individual attention head at inference time. These
+          multiply the activations on the way out, so 0 ablates and 2 doubles.
+          Nothing here is retrained — it is applied live to the forward pass.
+        </p>
+        <div id="layer-controls" class="layer-controls"></div>
+      </div>
+
+      <!-- Attention -->
+      <div class="tabpane" data-pane="attention">
+        <p class="pane-note">
+          Attention from the most recent run. Each square is one head: rows are
+          query positions, columns are keys. Brighter means more weight.
+        </p>
+        <div id="attn-grid" class="attn-grid">
+          <div class="empty-note">Send a message to capture attention.</div>
+        </div>
+      </div>
+
+      <!-- Next token -->
+      <div class="tabpane" data-pane="logits">
+        <div class="probe-row">
+          <input id="probe-text" type="text" placeholder="probe raw text, e.g. how are" />
+          <button class="btn" id="btn-probe">probe</button>
+        </div>
+        <div class="dist-meta" id="dist-meta"></div>
+        <div id="dist" class="dist">
+          <div class="empty-note">Run the model to see its next-token distribution.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel panel-log">
+      <div class="panel-head"><h2>Edit log</h2><span class="dim" id="log-count">0 edits</span></div>
+      <div class="log" id="log"><div class="empty-note">No weight edits yet.</div></div>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script src="/app.js"></script>
+</body>
+</html>
