@@ -50,6 +50,10 @@ Verify the hand-written gradients first if you like:
 python -m tests.test_grad
 ```
 
+The rest of the tests (tokenizer, sampling, and the HTTP API against a live
+server) run with `pip install -r requirements-dev.txt && pytest`. CI runs the
+same thing plus `ruff check`.
+
 ```
 1,448 params checked across 28 tensors
 All gradients match finite differences (rel err < 1e-05).
