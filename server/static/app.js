@@ -25,6 +25,7 @@
     controls: { headGain: [], attnGain: [], mlpGain: [] },
     history: [],
     lastAttention: null,
+    lastAttnArgs: null,
     lastContext: null,
     busy: false,
   };
@@ -47,17 +48,38 @@
   }
 
   // ── colour maps ─────────────────────────────────────────────
-  // Diverging blue → black → amber, centred on zero.
+  // The endpoints live in app.css as "r g b" custom properties so each theme
+  // picks its own: dark fades from black, light fades from the panel colour.
+  let palette = readPalette();
+
+  function readPalette() {
+    const css = getComputedStyle(document.documentElement);
+    const rgb = (name, fallback) => {
+      const parts = css.getPropertyValue(name).trim().split(/\s+/).map(Number);
+      return parts.length === 3 && parts.every((n) => !Number.isNaN(n)) ? parts : fallback;
+    };
+    return {
+      zero: rgb("--hm-zero", [0, 0, 0]),
+      pos: rgb("--hm-pos", [212, 160, 80]),
+      neg: rgb("--hm-neg", [91, 138, 196]),
+      attn: rgb("--attn-hi", [226, 172, 92]),
+    };
+  }
+
+  function mix(from, to, m) {
+    return [0, 1, 2].map((i) => Math.round(from[i] + (to[i] - from[i]) * m));
+  }
+
+  // Diverging blue → zero → amber, centred on zero.
   function divergingColor(v, limit) {
     const t = Math.max(-1, Math.min(1, v / (limit || 1)));
     const m = Math.pow(Math.abs(t), 0.65); // gamma lift so small weights stay visible
-    if (t >= 0) return [Math.round(212 * m), Math.round(160 * m), Math.round(80 * m)];
-    return [Math.round(91 * m), Math.round(138 * m), Math.round(196 * m)];
+    return mix(palette.zero, t >= 0 ? palette.pos : palette.neg, m);
   }
 
   function sequentialColor(v) {
     const m = Math.pow(Math.max(0, Math.min(1, v)), 0.55);
-    return [Math.round(226 * m), Math.round(172 * m), Math.round(92 * m)];
+    return mix(palette.zero, palette.attn, m);
   }
 
   function drawColorbar() {
@@ -79,6 +101,7 @@
   function drawHeatmap() {
     const h = S.heat;
     const cv = $("heatmap");
+    cv.parentElement.classList.toggle("has-map", !!h);
     if (!h) { cv.width = cv.height = 0; return; }
 
     const rows = h.grid.length;
@@ -301,6 +324,7 @@
 
   // ── attention ───────────────────────────────────────────────
   function renderAttention(maps, context, singleRow) {
+    S.lastAttnArgs = [maps, context, singleRow];
     const box = $("attn-grid");
     if (!maps || !maps.length) {
       box.innerHTML = '<div class="empty-note">No attention captured yet.</div>';
@@ -625,6 +649,30 @@
     });
 
     window.addEventListener("resize", () => drawHeatmap());
+
+    $("btn-theme").addEventListener("click", toggleTheme);
+    syncThemeButton();
+  }
+
+  // ── theme ───────────────────────────────────────────────────
+  function syncThemeButton() {
+    const light = document.documentElement.getAttribute("data-theme") === "light";
+    $("btn-theme").setAttribute("aria-label", light ? "switch to dark theme" : "switch to light theme");
+  }
+
+  function toggleTheme() {
+    const root = document.documentElement;
+    const toLight = root.getAttribute("data-theme") !== "light";
+    if (toLight) root.setAttribute("data-theme", "light");
+    else root.removeAttribute("data-theme");
+    try { localStorage.setItem("theme", toLight ? "light" : "dark"); } catch (err) { /* no storage, fine */ }
+    syncThemeButton();
+
+    // canvases hold baked pixels, so they have to be repainted with the new zero colour
+    palette = readPalette();
+    drawColorbar();
+    drawHeatmap();
+    if (S.lastAttnArgs) renderAttention(...S.lastAttnArgs);
   }
 
   // ── boot ────────────────────────────────────────────────────
