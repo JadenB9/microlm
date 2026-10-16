@@ -9,18 +9,19 @@ Run: python -m server.app   then open http://127.0.0.1:8000
 
 import argparse
 import json
+import math
 import mimetypes
 import os
 import posixpath
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import parse_qs, unquote, urlparse
 
 import numpy as np
 
-from microlm.model import Config, Controls, load, forward, param_count, block_key
-from microlm.tokenizer import Tokenizer
+from microlm.model import Controls, block_key, forward, load, param_count
 from microlm.sample import generate, next_token_distribution
+from microlm.tokenizer import Tokenizer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -30,6 +31,33 @@ TOKENIZER = os.path.join(ROOT, "checkpoints", "tokenizer.json")
 
 MAX_CELLS = 160          # heatmaps are downsampled to at most this per side
 MAX_BODY = 4 * 1024 * 1024
+MAX_NEW_TOKENS = 256     # the UI slider stops at 64; this is the hard ceiling
+
+
+class HttpError(Exception):
+    """Becomes a JSON error response instead of a dropped connection."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+class BadRequest(HttpError):
+    def __init__(self, message):
+        super().__init__(400, message)
+
+
+def _finite(x, what="value"):
+    """float() with the NaN/inf escape hatches closed.
+
+    json.loads happily turns 1e400 into inf, and one inf weight turns the next
+    forward pass into NaN soup, so every number that reaches the model goes
+    through here.
+    """
+    v = float(x)
+    if not math.isfinite(v):
+        raise BadRequest(f"{what} must be a finite number")
+    return v
 
 
 class ModelState:
@@ -107,30 +135,41 @@ class ModelState:
     def edit(self, name, op, **kw):
         arr = self.params[name]
         view = arr.reshape(1, -1) if arr.ndim == 1 else arr
+        rows, cols = view.shape
 
         r0 = int(kw.get("row", 0))
         c0 = int(kw.get("col", 0))
-        r1 = min(view.shape[0], r0 + int(kw.get("rowSpan", 1)))
-        c1 = min(view.shape[1], c0 + int(kw.get("colSpan", 1)))
+        r1 = r0 + int(kw.get("rowSpan", 1))
+        c1 = c0 + int(kw.get("colSpan", 1))
+        # A negative index would silently wrap around to the far end of the
+        # tensor, so the block has to start inside it.
+        if not (0 <= r0 < rows and 0 <= c0 < cols and r1 > r0 and c1 > c0):
+            raise BadRequest("row/col block is outside the tensor")
+        r1, c1 = min(rows, r1), min(cols, c1)
         target = (slice(r0, r1), slice(c0, c1))
+        before = view[target].copy()
 
         if op == "set":
-            view[target] = float(kw["value"])
-            detail = f"= {float(kw['value']):.4g}"
+            value = _finite(kw["value"])
+            view[target] = value
+            detail = f"= {value:.4g}"
         elif op == "scale":
-            view[target] *= float(kw["value"])
-            detail = f"x {float(kw['value']):.4g}"
+            value = _finite(kw["value"])
+            with np.errstate(over="ignore"):   # overflow is caught below
+                view[target] *= value
+            detail = f"x {value:.4g}"
         elif op == "zero":
             view[target] = 0.0
             detail = "-> 0"
         elif op == "noise":
-            sigma = float(kw["value"]) * (float(arr.std()) or 1.0)
+            amount = _finite(kw["value"])
+            sigma = amount * (float(arr.std()) or 1.0)
             rng = np.random.default_rng()
             block = view[target]
             view[target] = block + rng.normal(0, sigma, block.shape)
-            detail = f"+ noise {float(kw['value']):.3g}s"
+            detail = f"+ noise {amount:.3g}s"
         elif op == "prune":
-            frac = float(kw["value"])
+            frac = _finite(kw["value"])
             flat = np.abs(arr).reshape(-1)
             if 0 < frac < 1 and flat.size:
                 cut = np.quantile(flat, frac)
@@ -144,7 +183,13 @@ class ModelState:
             self.edits.append({"tensor": name, "op": op, "detail": detail})
             return detail
         else:
-            raise ValueError(f"unknown op {op}")
+            raise BadRequest(f"unknown op {op}")
+
+        # Scaling by 1e300 overflows to inf and sampling falls over on the next
+        # request. Refuse the edit instead and put the block back.
+        if not np.isfinite(view[target]).all():
+            view[target] = before
+            raise BadRequest("edit would make weights non-finite")
 
         span = "" if (r1 - r0 == 1 and c1 - c0 == 1) else f" [{r1-r0}x{c1-c0}]"
         self.edits.append({
@@ -152,6 +197,36 @@ class ModelState:
             "detail": f"[{r0},{c0}]{span} {detail}",
         })
         return detail
+
+    def set_controls(self, payload):
+        """Replace any of the three gain arrays; shapes must match the model."""
+        cfg = self.cfg
+        shapes = {
+            "headGain": (cfg.n_layer, cfg.n_head),
+            "attnGain": (cfg.n_layer,),
+            "mlpGain": (cfg.n_layer,),
+        }
+        new = {}
+        for key, shape in shapes.items():
+            if key not in payload:
+                continue
+            try:
+                arr = np.asarray(payload[key], dtype=float)
+            except (TypeError, ValueError):
+                raise BadRequest(f"{key} must be a list of numbers") from None
+            if arr.size != math.prod(shape):
+                raise BadRequest(f"{key} needs {math.prod(shape)} values")
+            if not np.isfinite(arr).all():
+                raise BadRequest(f"{key} must be finite")
+            new[key] = arr.reshape(shape)
+        # Only commit once everything validated, so a bad request can't leave
+        # the controls half-updated.
+        if "headGain" in new:
+            self.controls.head_gain = new["headGain"]
+        if "attnGain" in new:
+            self.controls.attn_gain = new["attnGain"]
+        if "mlpGain" in new:
+            self.controls.mlp_gain = new["mlpGain"]
 
     def reset_all(self):
         for k, v in self.base_params.items():
@@ -191,33 +266,50 @@ def top_tokens(state, probs, logits, n=12):
     ]
 
 
+def read_sampling(payload, temperature, top_p, repetition_penalty):
+    """Pull the decoding knobs out of a request. Anything odd is a 400."""
+    s = payload.get("sampling", {})
+    if not isinstance(s, dict):
+        raise BadRequest("sampling must be an object")
+    kwargs = {
+        "temperature": _finite(s.get("temperature", temperature), "temperature"),
+        "top_k": int(s.get("topK", 0)),
+        "top_p": _finite(s.get("topP", top_p), "topP"),
+        "repetition_penalty": _finite(
+            s.get("repetitionPenalty", repetition_penalty), "repetitionPenalty"),
+    }
+    return s, kwargs
+
+
 def handle_chat(state, payload):
     history = payload.get("history", [])
-    s = payload.get("sampling", {})
+    if not isinstance(history, list) or not all(
+        isinstance(t, dict) and isinstance(t.get("text", ""), str) for t in history
+    ):
+        raise BadRequest("history must be a list of {role, text} objects")
+    s, kwargs = read_sampling(payload, temperature=0.8, top_p=0.95, repetition_penalty=1.1)
     seed = s.get("seed")
     rng = np.random.default_rng(int(seed)) if seed not in (None, "") else np.random.default_rng()
+    max_new = max(1, min(int(s.get("maxTokens", 32)), MAX_NEW_TOKENS))
 
     with state.lock:
         ids = build_prompt_ids(state, history)
-        kwargs = dict(
-            temperature=float(s.get("temperature", 0.8)),
-            top_k=int(s.get("topK", 0)),
-            top_p=float(s.get("topP", 0.95)),
-            repetition_penalty=float(s.get("repetitionPenalty", 1.1)),
-        )
-        produced = generate(
-            state.params, state.cfg, state.tok, ids,
-            max_new_tokens=int(s.get("maxTokens", 32)),
-            controls=state.controls, rng=rng, **kwargs,
-        )
+        try:
+            produced = generate(
+                state.params, state.cfg, state.tok, ids,
+                max_new_tokens=max_new, controls=state.controls, rng=rng, **kwargs,
+            )
+            # Re-run once on the prompt to report the first-step distribution
+            # and attention, so the UI shows what drove the reply.
+            probs, raw, attn = next_token_distribution(
+                state.params, state.cfg, ids, controls=state.controls,
+                capture_attn=True, **kwargs,
+            )
+        except (ValueError, FloatingPointError) as exc:
+            # Gains of 1e6 and the like get past validation (they are finite)
+            # but still blow the forward pass up. Say so instead of hanging up.
+            raise HttpError(500, f"model run failed: {exc}") from exc
         reply = state.tok.decode(produced)
-
-        # Re-run once on the prompt to report the first-step distribution
-        # and attention, so the UI shows what drove the reply.
-        probs, raw, attn = next_token_distribution(
-            state.params, state.cfg, ids, controls=state.controls,
-            capture_attn=True, **kwargs,
-        )
         window = ids[-state.cfg.block_size:]
         attn_last = [layer[0, :, -1, :].round(5).tolist() for layer in attn]
         context = [state.tok.vocab[i] for i in window]
@@ -236,17 +328,18 @@ def handle_chat(state, payload):
 def handle_probe(state, payload):
     """Run raw text through the model and report next-token stats + attention."""
     text = payload.get("text", "")
+    if not isinstance(text, str):
+        raise BadRequest("text must be a string")
+    _, kwargs = read_sampling(payload, temperature=1.0, top_p=1.0, repetition_penalty=1.0)
     with state.lock:
         ids = state.tok.encode(text) or [state.tok.user_id]
-        s = payload.get("sampling", {})
-        probs, raw, attn = next_token_distribution(
-            state.params, state.cfg, ids, controls=state.controls,
-            temperature=float(s.get("temperature", 1.0)),
-            top_k=int(s.get("topK", 0)),
-            top_p=float(s.get("topP", 1.0)),
-            repetition_penalty=float(s.get("repetitionPenalty", 1.0)),
-            capture_attn=True,
-        )
+        try:
+            probs, raw, attn = next_token_distribution(
+                state.params, state.cfg, ids, controls=state.controls,
+                capture_attn=True, **kwargs,
+            )
+        except (ValueError, FloatingPointError) as exc:
+            raise HttpError(500, f"model run failed: {exc}") from exc
         window = ids[-state.cfg.block_size:]
         return {
             "topTokens": top_tokens(state, probs, raw, n=16),
@@ -258,7 +351,7 @@ def handle_probe(state, payload):
 
 def handle_perplexity(state):
     """Quick health metric so weight edits have a visible cost."""
-    from microlm.corpus import load_conversations, encode_stream, get_batch
+    from microlm.corpus import encode_stream, get_batch, load_conversations
     from microlm.ops import cross_entropy
 
     path = os.path.join(ROOT, "data", "chitchat.jsonl")
@@ -279,6 +372,12 @@ def handle_perplexity(state):
     return {"available": True, "loss": mean, "perplexity": float(np.exp(mean))}
 
 
+def _no_constants(name):
+    # json.loads would otherwise accept NaN / Infinity, which are not JSON and
+    # would walk straight into the weights.
+    raise BadRequest(f"{name} is not valid JSON")
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "microlm"
 
@@ -294,14 +393,43 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
 
+    def _check_origin(self):
+        """Refuse POSTs from other sites.
+
+        Browsers attach an Origin header to every POST, and a page on any
+        website can fire one at a local port. Same origin only; requests
+        without the header (curl, scripts) are fine.
+        """
+        origin = self.headers.get("Origin")
+        if origin is None:
+            return
+        host = self.headers.get("Host", "")
+        if urlparse(origin).netloc.lower() != host.lower():
+            raise HttpError(403, "cross-origin request refused")
+
     def _read_json(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        if length <= 0 or length > MAX_BODY:
-            return {}
-        return json.loads(self.rfile.read(length) or b"{}")
+        ctype = self.headers.get("Content-Type", "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            raise HttpError(415, "send application/json")
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise BadRequest("bad Content-Length") from None
+        if length > MAX_BODY:
+            self.close_connection = True
+            raise HttpError(413, "body too large")
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            body = json.loads(raw, parse_constant=_no_constants)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise BadRequest("bad json") from None
+        if not isinstance(body, dict):
+            raise BadRequest("expected a JSON object")
+        return body
 
     def do_GET(self):
         url = urlparse(self.path)
@@ -344,10 +472,16 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         state = STATE
         try:
+            self._check_origin()
             payload = self._read_json()
-        except json.JSONDecodeError:
-            return self._send(400, {"error": "bad json"})
+            return self._dispatch_post(path, state, payload)
+        except HttpError as exc:
+            return self._send(exc.code, {"error": str(exc)})
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            # Wrong types, missing fields, ints that don't fit: the client's fault.
+            return self._send(400, {"error": f"bad request: {exc}"})
 
+    def _dispatch_post(self, path, state, payload):
         if path == "/api/chat":
             return self._send(200, handle_chat(state, payload))
 
@@ -361,26 +495,16 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(404, {"error": "unknown tensor"})
                 # `name` and `op` are positional here - keep them out of kwargs.
                 kw = {k: v for k, v in payload.items() if k not in ("name", "op")}
-                try:
-                    detail = state.edit(name, payload.get("op", "set"), **kw)
-                except (ValueError, KeyError, TypeError) as exc:
-                    return self._send(400, {"error": str(exc)})
+                detail = state.edit(name, payload.get("op", "set"), **kw)
                 return self._send(200, {
                     "ok": True, "detail": detail,
-                    "summary": [t for t in state.tensor_summary() if t["name"] == name][0],
+                    "summary": next(t for t in state.tensor_summary() if t["name"] == name),
                     "dirty": state.dirty(),
                 })
 
         if path == "/api/controls":
             with state.lock:
-                c = state.controls
-                if "headGain" in payload:
-                    c.head_gain = np.array(payload["headGain"], dtype=float).reshape(
-                        state.cfg.n_layer, state.cfg.n_head)
-                if "attnGain" in payload:
-                    c.attn_gain = np.array(payload["attnGain"], dtype=float)
-                if "mlpGain" in payload:
-                    c.mlp_gain = np.array(payload["mlpGain"], dtype=float)
+                state.set_controls(payload)
             return self._send(200, {"ok": True})
 
         if path == "/api/reset":
@@ -393,10 +517,14 @@ class Handler(BaseHTTPRequestHandler):
     def _serve_static(self, path):
         if path in ("/", ""):
             path = "/index.html"
-        # Normalise and refuse anything that escapes the static directory.
-        rel = posixpath.normpath(path).lstrip("/")
-        full = os.path.normpath(os.path.join(STATIC, rel))
-        if not full.startswith(os.path.realpath(STATIC)) or not os.path.isfile(full):
+        # Resolve symlinks on both sides and insist the file sits inside the
+        # static directory. A bare prefix check would wave /static-evil/
+        # through, and comparing a normpath against a realpath 404'd every
+        # checkout that lives behind a symlink.
+        root = os.path.realpath(STATIC)
+        rel = posixpath.normpath(unquote(path)).lstrip("/")
+        full = os.path.realpath(os.path.join(root, rel))
+        if not full.startswith(root + os.sep) or not os.path.isfile(full):
             return self._send(404, "not found", "text/plain")
 
         ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
