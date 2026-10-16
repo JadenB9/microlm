@@ -76,8 +76,8 @@ class Tokenizer:
                 out.append(tok)
             elif re.fullmatch(r"[^\sa-z0-9]", tok) and tok not in "([{":
                 out.append(tok)  # closing punctuation hugs the previous word
-            elif out[-1] in "([{":
-                out.append(tok)
+            elif out[-1].lstrip() in "([{":
+                out.append(tok)  # and the first word after an opening bracket hugs it
             else:
                 out.append(" " + tok)
 
