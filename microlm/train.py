@@ -10,9 +10,9 @@ import time
 
 import numpy as np
 
-from .model import Config, init_params, loss_and_grads, forward, param_count, save
+from .corpus import build_tokenizer, encode_stream, get_batch, load_conversations, split_stream
+from .model import Config, forward, init_params, loss_and_grads, param_count, save
 from .ops import cross_entropy
-from .corpus import load_conversations, build_tokenizer, encode_stream, split_stream, get_batch
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(HERE, "data", "chitchat.jsonl")

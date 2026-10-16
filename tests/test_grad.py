@@ -4,8 +4,8 @@ Every gradient in model.py is written by hand, so the only way to trust it is
 to compare against central finite differences. Run: python -m tests.test_grad
 """
 
-import sys
 import os
+import sys
 
 import numpy as np
 
@@ -14,9 +14,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from microlm.model import (  # noqa: E402
     Config,
     Controls,
-    init_params,
-    forward,
     backward,
+    forward,
+    init_params,
     param_count,
 )
 from microlm.ops import cross_entropy  # noqa: E402
@@ -120,6 +120,11 @@ def main():
 
     print(f"All gradients match finite differences (rel err < {tol:g}).")
     return 0
+
+
+def test_gradients_match_finite_differences():
+    # Same check, run by pytest. The table still prints under -s.
+    assert main() == 0
 
 
 if __name__ == "__main__":

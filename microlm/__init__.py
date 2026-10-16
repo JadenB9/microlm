@@ -1,4 +1,4 @@
-from .model import Config, Controls, init_params, forward, backward, loss_and_grads, param_count
+from .model import Config, Controls, backward, forward, init_params, loss_and_grads, param_count
 from .tokenizer import Tokenizer
 
 __all__ = [

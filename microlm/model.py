@@ -8,20 +8,20 @@ at inference time without retraining - that is what the weight inspector drives.
 """
 
 import json
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 
 import numpy as np
 
 from .ops import (
-    linear_forward,
-    linear_backward,
-    layernorm_forward,
-    layernorm_backward,
-    gelu_forward,
+    cross_entropy,
     gelu_backward,
+    gelu_forward,
+    layernorm_backward,
+    layernorm_forward,
+    linear_backward,
+    linear_forward,
     softmax,
     softmax_backward,
-    cross_entropy,
 )
 
 
